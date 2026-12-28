@@ -1,12 +1,11 @@
-// Use preloadRequire for Electron preload scripts
+// Electron preload script — exposes only scoped IPC methods (no raw Node fs/path)
 const { contextBridge, ipcRenderer } = require('electron');
-const path = require('path');
-const fs = require('fs');
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  path: path,
-  fs: fs,
   selectFiles: () => ipcRenderer.invoke('select-files'),
+  resolvePairedMp4s: (filePaths) => ipcRenderer.invoke('resolve-paired-mp4s', filePaths),
+  getFileTimestamps: (filePaths) => ipcRenderer.invoke('get-file-timestamps', filePaths),
+  mergeSrtOnly: (mp4Paths) => ipcRenderer.invoke('merge-srt-only', mp4Paths),
   processFiles: (filePaths) => ipcRenderer.invoke('process-files', filePaths),
   saveSRT: (srtContent, defaultName) => ipcRenderer.invoke('save-srt', srtContent, defaultName),
   getOutputDir: () => ipcRenderer.invoke('get-output-dir'),

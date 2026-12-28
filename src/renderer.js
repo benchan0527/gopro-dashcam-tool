@@ -3,6 +3,9 @@ let processedResults = [];
 let currentSRTContent = '';
 let currentFileName = '';
 
+const DEFAULT_MAX_SEGMENT_GB = 128;
+const DEFAULT_MAX_SEGMENT_HOURS = 12;
+
 // Debug: log when renderer loads
 console.log('[Renderer] Loading...');
 
@@ -95,13 +98,7 @@ if (!electronAPI) {
     electronAPI.onEncoderStatus(apply);
   }
 })();
-let path = electronAPI?.path || null;
-let fs = electronAPI?.fs || null;
-if (path && fs) {
-  console.log('[Renderer] Got path/fs from electronAPI');
-} else {
-  console.log('[Renderer] path/fs not available, some features may be limited');
-}
+// Scoped IPC only — no direct Node fs/path access in renderer
 
 const dropZone = document.getElementById('dropZone');
 const selectedFilesDiv = document.getElementById('selectedFiles');
@@ -166,48 +163,19 @@ dropZone.addEventListener('drop', (e) => {
   }
 });
 
-function addFiles(files) {
-  for (const file of files) {
-    const lowerFile = file.toLowerCase();
-    let ext = '.mp4';
-    if (lowerFile.endsWith('.srt')) ext = '.srt';
-    else if (lowerFile.endsWith('.lrv')) ext = '.lrv';
-    
-    if (ext === '.srt' && path && fs) {
-      // For SRT files, find corresponding MP4 in same directory
-      const baseName = path.basename(file, '.srt');
-      const dir = path.dirname(file);
-      const mp4Path = path.join(dir, baseName + '.MP4');
-      const mp4PathLower = path.join(dir, baseName + '.mp4');
-      
-      // Check if MP4 exists
-      let actualMp4 = mp4Path;
-      if (!fs.existsSync(mp4Path)) {
-        actualMp4 = mp4PathLower;
-      }
-      
-      if (fs.existsSync(actualMp4) && !selectedFiles.includes(actualMp4)) {
-        selectedFiles.push(actualMp4);
-      }
-    } else if (ext === '.lrv' && path && fs) {
-      // For LRV files, find corresponding MP4 in same directory
-      const baseName = path.basename(file, '.lrv').replace('GL', 'GX');
-      const dir = path.dirname(file);
-      const mp4Path = path.join(dir, baseName + '.MP4');
-      const mp4PathLower = path.join(dir, baseName + '.mp4');
-      
-      let actualMp4 = mp4Path;
-      if (!fs.existsSync(mp4Path)) {
-        actualMp4 = mp4PathLower;
-      }
-      
-      if (fs.existsSync(actualMp4) && !selectedFiles.includes(actualMp4)) {
-        selectedFiles.push(actualMp4);
-      }
-    } else {
-      if (!selectedFiles.includes(file)) {
-        selectedFiles.push(file);
-      }
+async function addFiles(files) {
+  if (!files || !files.length) return;
+  let resolved = files;
+  if (electronAPI && typeof electronAPI.resolvePairedMp4s === 'function') {
+    try {
+      resolved = await electronAPI.resolvePairedMp4s(files);
+    } catch (e) {
+      console.warn('[Renderer] resolvePairedMp4s failed:', e);
+    }
+  }
+  for (const file of resolved) {
+    if (!selectedFiles.includes(file)) {
+      selectedFiles.push(file);
     }
   }
   renderFileList();
@@ -294,18 +262,6 @@ function handleDragEnd() {
   draggedItem = null;
 }
 
-// Get file creation date for sorting
-function getFileDate(filePath) {
-  if (!path || !fs) return 0;
-  try {
-    const stats = fs.statSync(filePath);
-    // Use ctime (creation time) on Windows, mtime on other systems
-    return stats.ctime || stats.mtime || 0;
-  } catch (e) {
-    return 0;
-  }
-}
-
 // Merge multiple SRT contents into one, renumbering subtitles, with time adjustment
 function mergeSRTContents(srtContents) {
   let merged = '';
@@ -368,7 +324,7 @@ function mergeSRTContents(srtContents) {
     }
     
     // Add offset for next file (continuous, no gap)
-    timeOffset += maxEndTime + 1000;
+    timeOffset += maxEndTime;
   }
   
   return merged;
@@ -379,15 +335,11 @@ processBtn.addEventListener('click', async () => {
   
   const mergeSRT = mergeSRTCheckbox?.checked || false;
   
-  // If merge SRT option is selected and multiple SRT files, sort by date
+  // If merge SRT option is selected and multiple files, sort by file timestamp via IPC
   let filesToProcess = [...selectedFiles];
-  if (mergeSRT && selectedFiles.length > 1 && path && fs) {
-    // Sort by MP4 creation date (earliest first)
-    filesToProcess.sort((a, b) => {
-      const dateA = getFileDate(a);
-      const dateB = getFileDate(b);
-      return dateA - dateB;
-    });
+  if (mergeSRT && selectedFiles.length > 1 && electronAPI?.getFileTimestamps) {
+    const timestamps = await electronAPI.getFileTimestamps(filesToProcess);
+    filesToProcess.sort((a, b) => (timestamps[a] || 0) - (timestamps[b] || 0));
   }
   
   progressSection.classList.add('active');
@@ -460,26 +412,10 @@ sortByDateBtn.addEventListener('click', async () => {
     const result = await electronAPI.sortFilesByDate(selectedFiles);
 
     if (result.success) {
-      // Update this.files with the sorted objects (including date/duration/codec)
-      result.files.forEach((sortedFile) => {
-        const existing = this.files.find((f) => f.path === sortedFile.path);
-        if (existing) {
-          existing.date = sortedFile.date;
-          existing.duration = sortedFile.duration;
-          existing.codec = sortedFile.codec;
-          existing.width = sortedFile.width;
-          existing.height = sortedFile.height;
-        }
-      });
-
-      // Re-sort this.files to match the sorted order
-      const sortedPaths = result.files.map((f) => f.path);
-      this.files.sort((a, b) => {
-        return sortedPaths.indexOf(a.path) - sortedPaths.indexOf(b.path);
-      });
-
-      this.renderList();
-      updateMergeStatus(`Sorted ${result.files.length} files by video date (earliest first)`);
+      const sortedPaths = result.files.map((f) => (typeof f === 'string' ? f : f.path));
+      selectedFiles = sortedPaths;
+      renderFileList();
+      updateMergeStatus(`Sorted ${sortedPaths.length} files by video date (earliest first)`);
     } else {
       alert('Sorting failed: ' + result.error);
     }
@@ -538,60 +474,31 @@ mergeBtn.addEventListener('click', () => {
   }
 });
 
-// Merge SRT only button - directly merge SRT files without processing
+// Merge SRT only button - directly merge SRT files via main-process IPC
 mergeSRTOnlyBtn.addEventListener('click', async () => {
   if (selectedFiles.length === 0) {
     alert('Please drag files first');
     return;
   }
-  
-  if (!path || !fs) {
-    alert('File system not available');
+
+  const res = await electronAPI.mergeSrtOnly(selectedFiles);
+  if (!res || !res.success) {
+    alert(res?.error || 'No SRT files found for the selected videos');
     return;
   }
-  
-  // Find all SRT files from selected MP4 files
-  const srtFiles = [];
-  for (const mp4File of selectedFiles) {
-    const dir = path.dirname(mp4File);
-    const baseName = path.basename(mp4File, path.extname(mp4File));
-    const srtPath = path.join(dir, baseName + '.srt');
-    const srtPathUpper = path.join(dir, baseName + '.SRT');
-    
-    if (fs.existsSync(srtPath)) {
-      srtFiles.push({ path: srtPath, mp4: mp4File });
-    } else if (fs.existsSync(srtPathUpper)) {
-      srtFiles.push({ path: srtPathUpper, mp4: mp4File });
-    }
-  }
-  
-  if (srtFiles.length === 0) {
-    alert('No SRT files found for the selected videos');
-    return;
-  }
-  
-  // Sort by MP4 date (earliest first)
-  srtFiles.sort((a, b) => {
-    const dateA = getFileDate(a.mp4);
-    const dateB = getFileDate(b.mp4);
-    return dateA - dateB;
-  });
-  
-  // Parse and merge SRT with time adjustment
-  const mergedSRT = mergeSRTWithTimeAdjustment(srtFiles, fs);
-  
+
   // Save merged SRT
-  currentSRTContent = mergedSRT;
-  currentFileName = 'merged_' + new Date().toISOString().slice(0,10) + '.srt';
-  
+  currentSRTContent = res.srtContent;
+  currentFileName = 'merged_' + new Date().toISOString().slice(0, 10) + '.srt';
+
   previewContent.textContent = currentSRTContent;
   previewSection.classList.add('active');
-  
+
   // Auto save
   const saveResult = await electronAPI.saveSRT(currentSRTContent, currentFileName);
   if (!saveResult.canceled) {
     statusMessage.className = 'status-message success';
-    statusMessage.textContent = `Merged ${srtFiles.length} SRT files and saved to ${saveResult.filePath || currentFileName}`;
+    statusMessage.textContent = `Merged ${res.count} SRT files and saved to ${saveResult.filePath || currentFileName}`;
   }
 });
 
@@ -618,80 +525,7 @@ function msToSRTTime(ms) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(milliseconds).padStart(3, '0')}`;
 }
 
-// Merge SRT files with time adjustment to make them continuous
-function mergeSRTWithTimeAdjustment(srtFiles, fs) {
-  let mergedSRT = '';
-  let subtitleIndex = 1;
-  let timeOffset = 0;
-  
-  for (const srtFile of srtFiles) {
-    try {
-      const content = fs.readFileSync(srtFile.path, 'utf8');
-      
-      // First, calculate the duration of this SRT file
-      let maxEndTime = 0;
-      const timeRegex = /(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})/g;
-      let match;
-      while ((match = timeRegex.exec(content)) !== null) {
-        const endTime = parseSRTTime(match[2]);
-        if (endTime > maxEndTime) {
-          maxEndTime = endTime;
-        }
-      }
-      
-      // Now re-process the file with the time offset
-      const lines = content.split('\n');
-      let inSubtitle = false;
-      let lastTimecode = '';
-      
-      for (const line of lines) {
-        const trimmed = line.trim();
-        
-        // Check if this is a subtitle number
-        if (/^\d+$/.test(trimmed)) {
-          mergedSRT += subtitleIndex + '\n';
-          subtitleIndex++;
-          inSubtitle = true;
-          continue;
-        }
-        
-        // Check if this is a timecode line
-        if (trimmed.includes('-->')) {
-          const parts = trimmed.split('-->');
-          const startTime = parseSRTTime(parts[0].trim());
-          const endTime = parseSRTTime(parts[1].trim());
-          
-          const newStartTime = msToSRTTime(startTime + timeOffset);
-          const newEndTime = msToSRTTime(endTime + timeOffset);
-          
-          mergedSRT += `${newStartTime} --> ${newEndTime}\n`;
-          lastTimecode = newEndTime;
-          continue;
-        }
-        
-        // Add empty line between subtitles
-        if (trimmed === '' && inSubtitle) {
-          mergedSRT += '\n';
-          inSubtitle = false;
-          continue;
-        }
-        
-        // Add the text content
-        if (trimmed !== '') {
-          mergedSRT += trimmed + '\n';
-        }
-      }
-      
-      // Add offset for next file
-      timeOffset += maxEndTime; // No gap - continuous
-      
-    } catch (e) {
-      console.error('Error reading SRT:', srtFile.path, e);
-    }
-  }
-  
-  return mergedSRT;
-}
+// (SRT file merging now runs in main process via electronAPI.mergeSrtOnly)
 
 // Select output directory
 selectOutputBtn.addEventListener('click', async () => {
@@ -1037,11 +871,12 @@ const dc = {
       const codec = f.codec ? `${f.codec}${dim ? ' ' + dim : ''}` : '';
       const sel = f.selected ? 'selected' : '';
       const dateStr = f.date ? this.fmtDate(f.date) : (f.mtime ? this.fmtDate(new Date(f.mtime)) : '-');
+      const dateTitle = f.date ? (f.date instanceof Date ? f.date.toISOString() : String(f.date)) : '';
       return `
         <div class="file-row ${sel}" data-idx="${i}">
           <input type="checkbox" data-idx="${i}" ${f.selected ? 'checked' : ''}>
           <span class="fname" title="${f.path}">${f.name}</span>
-          <span class="fdate" title="${f.date ? f.date.toISOString() : ''}">${dateStr}</span>
+          <span class="fdate" title="${dateTitle}">${dateStr}</span>
           <span class="fsize">${this.fmtBytes(f.size)}</span>
           <span class="fdur">${this.fmtDuration(f.duration)}</span>
           <span class="fcodec">${codec || '-'}</span>
@@ -1080,8 +915,8 @@ const dc = {
     const totalSec   = sel.reduce((a, b) => a + (b.duration || 0), 0);
     if (totalSec === 0) return null; // no duration data yet
 
-    const maxGB     = Math.max(1, parseInt(this.$('dc-max-gb').value, 10) || 512);
-    const maxHours  = Math.max(1, parseInt(this.$('dc-max-hours').value, 10) || 24);
+    const maxGB     = Math.max(1, parseInt(this.$('dc-max-gb').value, 10) || DEFAULT_MAX_SEGMENT_GB);
+    const maxHours  = Math.max(1, parseInt(this.$('dc-max-hours').value, 10) || DEFAULT_MAX_SEGMENT_HOURS);
     const maxBytes  = maxGB * 1024 * 1024 * 1024;
     const maxSecs   = maxHours * 3600;
     const estimated = Math.ceil(totalBytes * 0.93);
@@ -1293,16 +1128,18 @@ const dc = {
 
     const options = {
       files: sel.map((f) => f.path),
+      fileDurations: sel.map((f) => f.duration || 0),
       outputDir: outDir,
       outputName: this.$('dc-output-name').value.trim(),
       tempDir: this.$('dc-temp-folder').value.trim() || null,
       cleanupTs: this.$('dc-cleanup-ts').checked,
       rotate180: this.$('dc-rotate-180').checked,
+      rotateMode: this.$('dc-rotate-mode') ? this.$('dc-rotate-mode').value : 'reencode',
       maxSegmentBytes: this.$('dc-enable-split').checked
-        ? Math.max(1, parseInt(this.$('dc-max-gb').value, 10) || 256) * 1024 * 1024 * 1024
+        ? Math.max(1, parseInt(this.$('dc-max-gb').value, 10) || DEFAULT_MAX_SEGMENT_GB) * 1024 * 1024 * 1024
         : Infinity,           // effectively disable splitting
       maxSegmentSeconds: this.$('dc-enable-split').checked
-        ? Math.max(1, parseInt(this.$('dc-max-hours').value, 10) || 12) * 3600
+        ? Math.max(1, parseInt(this.$('dc-max-hours').value, 10) || DEFAULT_MAX_SEGMENT_HOURS) * 3600
         : Infinity
     };
 
@@ -1398,143 +1235,103 @@ const dc = {
           console.log('[preflight] using temp dir:', p.tempDir, '(' + p.tempDirSource + ')');
         }
       } else if (p.phase === 'convert') {
-        // Use the bytes-based Overall % so the bar matches the info cells.
         const ov = p.overallTotalBytes > 0
           ? Math.min(100, (p.overallDoneBytes || 0) / p.overallTotalBytes * 100)
           : 0;
         bar.style.width = ov.toFixed(2) + '%';
-        cur.textContent = p.file ? p.file : '';
+        cur.textContent = '';
+        eta.textContent = '';
         text.textContent = p.message || `Converting ${p.tsIndex}/${p.tsTotal}`;
-        eta.textContent = (p.etaMs != null) ? `ETA: ${this.fmtEta(p.etaMs)}` : '';
 
         if (p.stage === 'skipped') {
-          this.setInfo('stage', `Skipped ${p.tsIndex}/${p.tsTotal} (corrupt)`, false, true);
+          this.setInfo('stage', `Skipped ${p.tsIndex}/${p.tsTotal}`, false, true);
         } else if (p.stage === 'progress') {
-          // Mid-conversion progress (rotation re-encode can take 30s+ per GB).
-          // Show per-file % so users know something is happening between 'starting'
-          // and 'done' — without this, the UI looked frozen during rotation.
           const filePct = p.fileSize > 0 && p.currentFileDone != null
             ? Math.round((p.currentFileDone / p.fileSize) * 100)
             : null;
           const stageLabel = (p.message && p.message.includes('Rotat'))
-            ? 'Rotating + encoding'
-            : 'Converting';
+            ? 'Phase 1 · Rotating'
+            : 'Phase 1 · Converting';
           this.setInfo('stage',
-            `${stageLabel} · ${p.tsIndex}/${p.tsTotal}` + (filePct != null ? ` · ${filePct}%` : ''),
+            `${stageLabel}` + (filePct != null ? ` (${filePct}%)` : ''),
             false, false);
         } else {
-          // 'starting' or 'done'
-          this.setInfo('stage', p.stage === 'done'
-            ? `Converting  ·  ${p.tsIndex}/${p.tsTotal}`
-            : 'Converting');
+          this.setInfo('stage', 'Phase 1 · Converting');
         }
         this.setInfo('current', p.file || '-');
-        this.setInfo('progress', `${p.tsIndex}/${p.tsTotal} files`);
         this.setInfo('speed', p.mbPerSec != null ? `${p.mbPerSec} MB/s` : '-');
-        this.setInfo('bitrate', '-');
-        this.setInfo('fps', '-');
-        this.setInfo('eta1', p.etaMs != null ? this.fmtEta(p.etaMs) : '-');
-        this.setInfo('eta2', '-');
+        this.setInfo('eta', p.etaMs != null ? this.fmtEta(p.etaMs) : '-');
         this.setInfo('elapsed', p.elapsedMs != null ? this.fmtEta(p.elapsedMs) : '-');
         this.setInfo('outsize', '-');
-        this.setInfo('intotal', this.fmtBytes(p.fileSize ? (this._intotal || 0) : 0));
-        this.setInfo('ts', `${p.tsIndex}/${p.tsTotal}`);
-        // Phase-level + overall bytes progress
+        this.setInfo('intotal', this.fmtBytes(this._intotal || 0));
+        this.setInfo('ts', p.workerCount ? `${p.tsIndex}/${p.tsTotal} (${p.workerCount}w)` : `${p.tsIndex}/${p.tsTotal}`);
         this.applyMergerPhases(p);
-        if (p.workerCount) {
-          this.setInfo('workers', p.workerCount);
-        }
       } else if (p.phase === 'concat') {
+        cur.textContent = '';
+        eta.textContent = '';
+        const isDirect = Boolean(p.directConcat);
         if (p.stage === 'starting') {
           const ov = p.overallTotalBytes > 0
             ? Math.min(100, (p.overallDoneBytes || 0) / p.overallTotalBytes * 100)
-            : 91;
+            : 0;
           bar.style.width = ov.toFixed(2) + '%';
           text.textContent = p.message || 'Concatenating...';
-          eta.textContent = p.totalSeconds
-            ? `Preparing concat: ${this.fmtDuration(p.totalSeconds)} total...`
-            : '';
-          this.setInfo('stage', 'Concatenating');
+          this.setInfo('stage', isDirect ? 'Direct Concat' : 'Phase 2 · Concat');
           this.setInfo('current', p.totalSeconds
-            ? `0 / ${this.fmtDuration(p.totalSeconds)}`
+            ? `0:00 / ${this.fmtDuration(p.totalSeconds)}`
             : '-');
-          this.setInfo('progress', '-');
-          this.setInfo('eta1', '-');
-          this.setInfo('eta2', '-');
+          this.setInfo('eta', p.etaMs != null ? this.fmtEta(p.etaMs) : '-');
           this.setInfo('speed', '-');
-          this.setInfo('bitrate', '-');
-          this.setInfo('fps', '-');
           this.setInfo('outsize', '-');
-          // Phase 1 fully done; Phase 2 starting at 0%
+          this.setInfo('ts', p.tsTotal ? `${p.tsTotal} files` : '-');
           this.applyMergerPhases(p);
         } else {
           // progress stage
           const ov = p.overallTotalBytes > 0
             ? Math.min(100, (p.overallDoneBytes || 0) / p.overallTotalBytes * 100)
-            : 95;
+            : 0;
           bar.style.width = ov.toFixed(2) + '%';
           text.textContent = p.message || 'Concatenating...';
-          if (p.etaMs != null && p.etaMs >= 0) {
-            eta.textContent = p.totalSeconds
-              ? `ETA: ${this.fmtEta(p.etaMs)}  (${this.fmtDuration(p.currentSeconds || 0)} / ${this.fmtDuration(p.totalSeconds || 0)})`
-              : `ETA: ${this.fmtEta(p.etaMs)}`;
-          } else {
-            eta.textContent = '';
-          }
 
-          this.setInfo('stage', 'Concatenating  ·  muxing');
+          this.setInfo('stage', isDirect ? 'Direct Concat' : 'Phase 2 · Concat');
           this.setInfo('current', `${this.fmtDuration(p.currentSeconds || 0)} / ${this.fmtDuration(p.totalSeconds || 0)}`);
-          this.setInfo('progress', p.totalSeconds
-            ? `${Math.round(((p.currentSeconds || 0) / p.totalSeconds) * 100)}%`
-            : '-');
-          this.setInfo('speed', p.mbPerSec != null ? `${p.mbPerSec} MB/s` : '-');
-          this.setInfo('bitrate', p.ffmpegBitrate || '-');
-          this.setInfo('fps', p.ffmpegFps || '-');
-          this.setInfo('eta1', '-');
-          this.setInfo('eta2', p.etaMs != null ? this.fmtEta(p.etaMs) : '-');
+          const speedParts = [];
+          if (p.mbPerSec != null && p.mbPerSec > 0) speedParts.push(`${p.mbPerSec} MB/s`);
+          if (p.ffmpegFps) speedParts.push(p.ffmpegFps);
+          this.setInfo('speed', speedParts.length ? speedParts.join(' · ') : '-');
+          this.setInfo('eta', p.etaMs != null ? this.fmtEta(p.etaMs) : '-');
           this.setInfo('elapsed', p.elapsedMs != null ? this.fmtEta(p.elapsedMs) : '-');
           this.setInfo('outsize', p.outputBytes != null ? this.fmtBytes(p.outputBytes) : '-');
-          this.setInfo('ts', `${p.tsTotal || this._tsTotal || '-'}/${p.tsTotal || this._tsTotal || '-'}`);
+          this.setInfo('ts', (p.tsTotal || this._tsTotal) ? `${p.tsTotal || this._tsTotal} files` : '-');
           this.applyMergerPhases(p);
         }
-        } else if (p.phase === 'stats') {
-        // Live stats — update the 5-row panel every 500ms.
-        // Preserve phase-level data from the last convert/concat event,
-        // and use stats payload for system-level metrics.
-        if (p.eta1Ms != null) this.setInfo('eta1', this.fmtEta(p.eta1Ms));
-        if (p.eta2Ms != null) this.setInfo('eta2', this.fmtEta(p.eta2Ms));
+      } else if (p.phase === 'stats') {
+        if (p.etaMs != null) this.setInfo('eta', this.fmtEta(p.etaMs));
         if (p.elapsedMs != null) this.setInfo('elapsed', this.fmtEta(p.elapsedMs));
-        // file progress from stats (convert phase shows 0-based index until convert event fires)
         if (p.tsTotal) this._tsTotal = p.tsTotal;
-        if (p.tsDone != null) {
-          this.setInfo('progress', `${p.tsDone}/${p.tsTotal}`);
-        }
-        this.setInfo('ts', `${p.tsDone || 0}/${p.tsTotal || '-'}`);
         this.setInfo('cpu', `${p.cpuPct.toFixed(0)}%`, p.cpuPct > 80);
         this.setInfo('mem', `${p.memMB} MB`);
         this.setInfo('disk', p.diskFreeGB != null ? `${p.diskFreeGB} GB` : '-',
                      p.diskFreeGB != null && p.diskFreeGB < 5);
         this.setInfo('outsize', p.outputBytes != null ? this.fmtBytes(p.outputBytes) : '-');
         this.setInfo('intotal', this.fmtBytes(p.totalInputBytes));
-        if (p.ffmpegSpeed) this.setInfo('speed', p.ffmpegSpeed);
-        if (p.ffmpegBitrate) this.setInfo('bitrate', p.ffmpegBitrate);
-        if (p.ffmpegFps) this.setInfo('fps', p.ffmpegFps);
       } else if (p.phase === 'done') {
         bar.style.width = '100%';
-        let doneMsg = `Done — ${this.fmtBytes(p.size)}, phase1 ${this.fmtEta(p.phase1Ms)}, phase2 ${this.fmtEta(p.phase2Ms)}`;
+        let doneMsg = p.directConcat
+          ? `Done — ${this.fmtBytes(p.size)} in ${this.fmtEta(p.phase2Ms)}`
+          : `Done — ${this.fmtBytes(p.size)}, phase1 ${this.fmtEta(p.phase1Ms)}, phase2 ${this.fmtEta(p.phase2Ms)}`;
         if (p.skippedCount > 0) {
           const names = (p.skippedInputs || []).map((s) => s.file).join(', ');
           doneMsg += ` — ${p.skippedCount} skipped (corrupt): ${names}`;
         }
         text.textContent = doneMsg;
         eta.textContent = '';
+        cur.textContent = '';
         this.setInfo('stage', p.skippedCount > 0 ? 'Complete (with skips)' : 'Complete', true);
         this.setInfo('current', '-');
-        this.setInfo('progress', '100%', true);
         this.setInfo('speed', p.avgSpeedMBps != null ? `${p.avgSpeedMBps} MB/s avg` : '-');
         this.setInfo('outsize', this.fmtBytes(p.size), true);
-        this.setInfo('eta1', '-');
-        this.setInfo('eta2', '-');
+        this.setInfo('eta', '-');
         this.setInfo('elapsed', this.fmtEta((p.phase1Ms || 0) + (p.phase2Ms || 0)));
         this.applyMergerPhases(p);
       } else if (p.phase === 'cancelled') {
@@ -1558,42 +1355,22 @@ const dc = {
   },
 
   resetInfoPanel() {
-    ['stage', 'current', 'progress', 'speed', 'bitrate', 'fps',
-     'eta1', 'eta2', 'elapsed', 'outsize', 'intotal', 'disk',
-     'cpu', 'mem', 'ts', 'phase1', 'phase2', 'overall', 'workers'].forEach((k) => this.setInfo(k, '-'));
+    ['stage', 'current', 'speed', 'eta', 'elapsed', 'outsize', 'intotal', 'disk',
+     'cpu', 'mem', 'ts', 'overall'].forEach((k) => this.setInfo(k, '-'));
     this._intotal = 0;
     this._tsTotal = 0;
   },
 
-  // Render Phase 1 % / Phase 2 % / Overall cells from bytes payloads.
-  // Both phases weighted 1:1 in overall (phase 1 ~= sum of inputs, phase 2 ~= 0.93×).
   applyMergerPhases(p) {
-    const p1 = p && p.phase1TotalBytes > 0
-      ? Math.min(100, (p.phase1DoneBytes || 0) / p.phase1TotalBytes * 100)
-      : null;
-    const p2 = p && p.phase2TotalBytes > 0
-      ? Math.min(100, (p.phase2DoneBytes || 0) / p.phase2TotalBytes * 100)
-      : null;
     const o = p && p.overallTotalBytes > 0
       ? Math.min(100, (p.overallDoneBytes || 0) / p.overallTotalBytes * 100)
       : null;
-    if (p1 != null) {
-      this.setInfo('phase1',
-        p.phase1DoneBytes != null && p.phase1TotalBytes > 0
-          ? `${p1.toFixed(0)}% (${this.fmtBytes(p.phase1DoneBytes)}/${this.fmtBytes(p.phase1TotalBytes)})`
-          : `${p1.toFixed(0)}%`);
-    }
-    if (p2 != null) {
-      this.setInfo('phase2',
-        p.phase2DoneBytes != null && p.phase2TotalBytes > 0
-          ? `${p2.toFixed(0)}% (${this.fmtBytes(p.phase2DoneBytes)}/${this.fmtBytes(p.phase2TotalBytes)})`
-          : `${p2.toFixed(0)}%`);
-    }
     if (o != null) {
+      const pctStr = o < 10 ? o.toFixed(1) : o.toFixed(0);
       this.setInfo('overall',
         p.overallDoneBytes != null && p.overallTotalBytes > 0
-          ? `${o.toFixed(0)}% (${this.fmtBytes(p.overallDoneBytes)}/${this.fmtBytes(p.overallTotalBytes)})`
-          : `${o.toFixed(0)}%`);
+          ? `${pctStr}% (${this.fmtBytes(p.overallDoneBytes)} / ${this.fmtBytes(p.overallTotalBytes)})`
+          : `${pctStr}%`);
     }
   }
 };
@@ -1626,6 +1403,14 @@ dc.$('dc-enable-split').addEventListener('change', (e) => {
 });
 // Initial visibility (checked = show options)
 dc.$('dc-split-options').style.display = dc.$('dc-enable-split').checked ? '' : 'none';
+
+// Toggle 180° rotation mode selector
+if (dc.$('dc-rotate-180') && dc.$('dc-rotate-mode')) {
+  dc.$('dc-rotate-180').addEventListener('change', (e) => {
+    dc.$('dc-rotate-mode').style.display = e.target.checked ? '' : 'none';
+  });
+  dc.$('dc-rotate-mode').style.display = dc.$('dc-rotate-180').checked ? '' : 'none';
+}
 
 // Live update split preview when limits change
 ['dc-max-gb', 'dc-max-hours'].forEach((id) => {
@@ -1693,12 +1478,35 @@ const splitter = {
 
   addPickedFiles(picked) {
     if (!picked || !picked.length) return;
+    const newlyAdded = [];
     for (const f of picked) {
       // Avoid duplicates by full path
-      if (!this.files.some((x) => x.path === f.path)) this.files.push(f);
+      if (!this.files.some((x) => x.path === f.path)) {
+        this.files.push(f);
+        newlyAdded.push(f);
+      }
     }
     this.renderFiles();
     this.updateStartBtn();
+    if (newlyAdded.length) this.probeAddedFiles(newlyAdded);
+  },
+
+  async probeAddedFiles(targets) {
+    const concurrency = 4;
+    let idx = 0;
+    const worker = async () => {
+      while (idx < targets.length) {
+        const f = targets[idx++];
+        try {
+          const r = await electronAPI.dashcamProbe(f.path);
+          if (r && r.success && r.duration) {
+            f.duration = r.duration;
+            this.updateSpSplitPreview();
+          }
+        } catch (e) {}
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
   },
 
   async pickFiles() {
@@ -1755,8 +1563,8 @@ const splitter = {
   // Compute per-file split preview for the Splitter tab.
   computeSpSplitPreviewData(file) {
     if (!file.duration) return null;
-    const maxGB    = Math.max(1, parseInt(this.$('sp-max-gb').value, 10) || 512);
-    const maxHours = Math.max(1, parseInt(this.$('sp-max-hours').value, 10) || 24);
+    const maxGB    = Math.max(1, parseInt(this.$('sp-max-gb').value, 10) || DEFAULT_MAX_SEGMENT_GB);
+    const maxHours = Math.max(1, parseInt(this.$('sp-max-hours').value, 10) || DEFAULT_MAX_SEGMENT_HOURS);
     const maxBytes = maxGB * 1024 * 1024 * 1024;
     const maxSecs  = maxHours * 3600;
 
@@ -1868,8 +1676,8 @@ const splitter = {
       files: this.files.map((f) => f.path),
       outputDir: outDir,
       outputName: this.$('sp-output-name').value.trim(),
-      maxSegmentBytes: Math.max(1, parseInt(this.$('sp-max-gb').value, 10) || 256) * 1024 * 1024 * 1024,
-      maxSegmentSeconds: Math.max(1, parseInt(this.$('sp-max-hours').value, 10) || 12) * 3600
+      maxSegmentBytes: Math.max(1, parseInt(this.$('sp-max-gb').value, 10) || DEFAULT_MAX_SEGMENT_GB) * 1024 * 1024 * 1024,
+      maxSegmentSeconds: Math.max(1, parseInt(this.$('sp-max-hours').value, 10) || DEFAULT_MAX_SEGMENT_HOURS) * 3600
     };
 
     const r = await electronAPI.dashcamSplit(options);
@@ -1919,7 +1727,7 @@ const splitter = {
         const r1 = this.$('sp-reveal-first');
         const r2 = this.$('sp-reveal-dir');
         if (r1) r1.addEventListener('click', () => electronAPI.dashcamReveal(firstPath));
-        if (r2) r2.addEventListener('click', () => electronAPI.dashcamReveal(firstPath));
+        if (r2) r2.addEventListener('click', () => electronAPI.dashcamReveal(revealDir || firstPath));
       }, 0);
     }
 

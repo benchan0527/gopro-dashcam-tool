@@ -1,6 +1,6 @@
 {
   "name": "gopro-dashcam-tool",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Merge GoPro / dashcam footage and extract GPS / G-Force / Speed telemetry as SRT subtitles",
   "main": "src/main.js",
   "scripts": {

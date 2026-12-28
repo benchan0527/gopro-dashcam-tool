@@ -1,12 +1,85 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const { spawn } = require('child_process');
 const gpmfExtract = require('gpmf-extract');
 const goproTelemetry = require('gopro-telemetry');
 const NodeGeocoder = require('node-geocoder');
 
 const INPUT_DIR = path.join(__dirname, 'input');
 const OUTPUT_DIR = path.join(__dirname, 'output');
+const MAX_BUFFER_READ_BYTES = 1.8 * 1024 * 1024 * 1024; // stay safely below Node's 2 GB Buffer limit
+
+function resolveMediaTool(name) {
+  const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  const candidates = [];
+  if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, exe));
+  candidates.push(path.join(__dirname, 'resources', exe));
+  for (const p of candidates) {
+    try { if (fs.existsSync(p)) return p; } catch (e) {}
+  }
+  return exe;
+}
+
+function probeDurationSec(filePath) {
+  return new Promise((resolve) => {
+    const proc = spawn(resolveMediaTool('ffprobe'), [
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      filePath
+    ], { windowsHide: true });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d.toString(); });
+    proc.on('close', () => {
+      const dur = parseFloat(out.trim());
+      resolve(Number.isFinite(dur) && dur > 0 ? dur : 30);
+    });
+    proc.on('error', () => resolve(30));
+  });
+}
+
+// Extract only the tiny GPMF metadata track via ffmpeg (supports >2 GB MP4s without reading whole file into RAM).
+function extractGpmfViaFfmpeg(filePath) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(resolveMediaTool('ffmpeg'), [
+      '-nostdin', '-hide_banner', '-loglevel', 'error',
+      '-i', filePath,
+      '-map', '0:m:handler_name:GoPro MET',
+      '-f', 'rawvideo',
+      '-'
+    ], { windowsHide: true });
+    const chunks = [];
+    let stderr = '';
+    proc.stdout.on('data', (chunk) => chunks.push(chunk));
+    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+    proc.on('close', async (code) => {
+      const rawData = Buffer.concat(chunks);
+      if (code === 0 && rawData.length > 0) {
+        const videoDuration = await probeDurationSec(filePath);
+        resolve({ rawData, timing: { videoDuration } });
+      } else {
+        reject(new Error(`ffmpeg GPMF extract failed (code ${code}): ${stderr.trim() || 'no GoPro MET stream'}`));
+      }
+    });
+    proc.on('error', reject);
+  });
+}
+
+// Read GPMF payload once (uses gpmf-extract for <=1.8 GB, ffmpeg track extract for >1.8 GB).
+async function extractRawGpmfOnce(filePath) {
+  const stats = fs.statSync(filePath);
+  if (stats.size > MAX_BUFFER_READ_BYTES) {
+    console.log(`File >1.8 GB (${(stats.size / 1024 / 1024 / 1024).toFixed(2)} GB), extracting GPMF stream via ffmpeg...`);
+    return extractGpmfViaFfmpeg(filePath);
+  }
+  const fileBuffer = fs.readFileSync(filePath);
+  const rawData = await gpmfExtract(fileBuffer);
+  if (!rawData || !rawData.rawData || rawData.rawData.length === 0) {
+    throw new Error('No GPMF data found in file');
+  }
+  return rawData;
+}
 
 const geoCache = new Map();
 
@@ -128,18 +201,8 @@ async function findPairedFiles(inputDir) {
 
 async function extractTelemetry(filePath, options = {}) {
   console.log(`Extracting telemetry from: ${path.basename(filePath)}`);
-  
-  const fileBuffer = fs.readFileSync(filePath);
-  console.log(`File buffer size: ${fileBuffer.length} bytes`);
-  
-  const rawData = await gpmfExtract(fileBuffer);
-  
-  if (!rawData || !rawData.rawData || rawData.rawData.length === 0) {
-    throw new Error('No GPMF data found in file');
-  }
-  
+  const rawData = options.rawData || await extractRawGpmfOnce(filePath);
   console.log(`Raw data length: ${rawData.rawData.length} bytes`);
-  console.log(`Timing:`, rawData.timing);
   
   const streams = options.streams || ['ACCL', 'GPS5', 'GPS'];
   
@@ -161,40 +224,24 @@ function getStreamData(telemetry, streamName) {
   return null;
 }
 
-function downsampleTo1Hz(samples, timeSamples) {
-  if (!samples || samples.length === 0) return { samples: [], times: [] };
-  
-  const result = [];
-  const resultTimes = [];
-  
-  let currentSecond = 0;
-  let currentGroup = [];
-  let currentTimes = [];
+// Group samples by integer second (cts is in milliseconds).
+function downsampleTo1Hz(samples, timeSamplesMs) {
+  const bySecond = new Map();
+  if (!samples || samples.length === 0) return bySecond;
   
   for (let i = 0; i < samples.length; i++) {
-    const sampleTime = timeSamples ? timeSamples[i] : i;
-    const sampleSecond = Math.floor(sampleTime);
-    
-    if (sampleSecond !== currentSecond) {
-      if (currentGroup.length > 0) {
-        result.push(currentGroup);
-        resultTimes.push(currentTimes);
-      }
-      currentSecond = sampleSecond;
-      currentGroup = [];
-      currentTimes = [];
+    const sampleSec = timeSamplesMs && timeSamplesMs[i] != null
+      ? Math.floor(timeSamplesMs[i] / 1000)
+      : i;
+    let bucket = bySecond.get(sampleSec);
+    if (!bucket) {
+      bucket = [];
+      bySecond.set(sampleSec, bucket);
     }
-    
-    currentGroup.push(samples[i]);
-    currentTimes.push(sampleTime);
+    bucket.push(samples[i]);
   }
   
-  if (currentGroup.length > 0) {
-    result.push(currentGroup);
-    resultTimes.push(currentTimes);
-  }
-  
-  return { samples: result, times: resultTimes };
+  return bySecond;
 }
 
 function calculateGForce(accelSample) {
@@ -257,13 +304,57 @@ async function generateSRT(telemetry, outputPath, duration) {
   console.log('GPS5 samples:', gps5Data?.samples?.length || 0);
   console.log('GPS samples:', gpsData?.samples?.length || 0);
   
-  // Extract values from telemetry structure (samples have .value property)
+  // Extract values from telemetry structure (samples have .value and .cts in ms)
   const accelSamples = accelData?.samples ? accelData.samples.map(s => s.value) : [];
   const accelTimes = accelData?.samples ? accelData.samples.map(s => s.cts) : [];
   
-  const downsampled = downsampleTo1Hz(accelSamples, accelTimes);
+  const accelBySecond = downsampleTo1Hz(accelSamples, accelTimes);
+
+  // Pre-index GPS5 samples by second (O(N) instead of O(N^2) .find() per second)
+  const gps5BySecond = new Map();
+  if (gps5Data?.samples) {
+    for (const s of gps5Data.samples) {
+      const sec = Math.floor((s.cts || 0) / 1000);
+      if (!gps5BySecond.has(sec)) {
+        gps5BySecond.set(sec, s);
+      }
+    }
+  }
   
   const totalSeconds = Math.ceil(duration);
+
+  // Pre-collect unique GPS coordinates needed (deduped to 4 decimals) and fetch in parallel batches (6x faster)
+  const uniqueCoords = new Map();
+  let scanGPS = null;
+  let seenAny = false;
+  for (let second = 0; second < totalSeconds; second++) {
+    const gps5Sample = gps5BySecond.get(second);
+    if (gps5Sample && gps5Sample.value && gps5Sample.value.length >= 5) {
+      const lat = gps5Sample.value[0];
+      const lon = gps5Sample.value[1];
+      if (lat && lon && lat !== 0 && lon !== 0) {
+        scanGPS = { lat, lon };
+      }
+    }
+    if (scanGPS && (!seenAny || second % 10 === 0)) {
+      seenAny = true;
+      const key = `${scanGPS.lat.toFixed(4)},${scanGPS.lon.toFixed(4)}`;
+      if (!geoCache.has(key) && !uniqueCoords.has(key)) {
+        uniqueCoords.set(key, scanGPS);
+      }
+    }
+  }
+  if (uniqueCoords.size > 0) {
+    const coordsArr = Array.from(uniqueCoords.values());
+    let nextCoord = 0;
+    const geoWorkers = Math.min(6, coordsArr.length);
+    await Promise.all(Array.from({ length: geoWorkers }, async () => {
+      while (nextCoord < coordsArr.length) {
+        const pt = coordsArr[nextCoord++];
+        await reverseGeocode(pt.lat, pt.lon);
+      }
+    }));
+  }
   
   let lastGForce = null;
   let lastSpeed = null;
@@ -273,43 +364,33 @@ async function generateSRT(telemetry, outputPath, duration) {
   const subtitleBlocks = [];
   
   for (let second = 0; second < totalSeconds; second++) {
-    const dsIndex = second;
-    
-    if (dsIndex < downsampled.samples.length) {
-      const avgAccel = averageAccelSamples(downsampled.samples[dsIndex]);
+    const accelBucket = accelBySecond.get(second);
+    if (accelBucket && accelBucket.length > 0) {
+      const avgAccel = averageAccelSamples(accelBucket);
       if (avgAccel) {
         lastGForce = calculateGForce(avgAccel);
       }
     }
     
     // GPS5 has speed in value[4] and lat/lon in value[0], value[1]
-    // cts is in milliseconds, so divide by 1000
-    if (gps5Data?.samples) {
-      const gps5Sample = gps5Data.samples.find((s) => {
-        const timeInSeconds = s.cts / 1000;
-        return Math.floor(timeInSeconds) === second;
-      });
+    const gps5Sample = gps5BySecond.get(second);
+    if (gps5Sample && gps5Sample.value && gps5Sample.value.length >= 5) {
+      const speedMps = gps5Sample.value[4];
+      if (speedMps != null && speedMps >= 0) {
+        lastSpeed = speedMps * 3.6;
+      }
       
-      if (gps5Sample && gps5Sample.value && gps5Sample.value.length >= 5) {
-        const speedMps = gps5Sample.value[4];
-        if (speedMps != null && speedMps > 0) {
-          lastSpeed = speedMps * 3.6;
-        }
-        
-        // Also get GPS from GPS5 since dedicated GPS stream is empty
-        const lat = gps5Sample.value[0];
-        const lon = gps5Sample.value[1];
-        if (lat && lon && lat !== 0 && lon !== 0) {
-          lastGPS = { lat, lon };
-        }
+      // Also get GPS from GPS5 since dedicated GPS stream is empty
+      const lat = gps5Sample.value[0];
+      const lon = gps5Sample.value[1];
+      if (lat && lon && lat !== 0 && lon !== 0) {
+        lastGPS = { lat, lon };
       }
     }
     
     // Use GPS5 for location if GPS stream is empty
     if (lastGPS && (lastLocation === 'N/A' || second % 10 === 0)) {
-      console.log(`[Geocoding] Calling for GPS: ${lastGPS.lat}, ${lastGPS.lon}`);
       lastLocation = await reverseGeocode(lastGPS.lat, lastGPS.lon);
-      console.log(`[Geocoding] Result: ${lastLocation}`);
     }
     
     const speedStr = lastSpeed !== null ? lastSpeed.toFixed(1) : 'N/A';
@@ -330,7 +411,7 @@ async function generateSRT(telemetry, outputPath, duration) {
   for (const block of subtitleBlocks) {
     srtContent += `${block.index}\n`;
     srtContent += `${formatTimeRange(block.startTime, block.duration)}\n`;
-    srtContent += `${block.text}\n\n\n`;
+    srtContent += `${block.text}\n\n`;
   }
   
   fs.writeFileSync(outputPath, srtContent, 'utf8');
@@ -353,21 +434,14 @@ async function processPair(pair) {
   
   let sourceFile = null;
   let usedSource = null;
+  let extractedRaw = null;
   
   if (pair.lrv) {
     console.log(`Trying LRV: ${path.basename(pair.lrv)}`);
     try {
-      const fileStats = fs.statSync(pair.lrv);
-      if (fileStats.size > 2 * 1024 * 1024 * 1024) {
-        console.log('LRV file too large, skipping');
-      } else {
-        const fileBuffer = fs.readFileSync(pair.lrv);
-        const testData = await gpmfExtract(fileBuffer);
-        if (testData && testData.rawData && testData.rawData.length > 0) {
-          sourceFile = pair.lrv;
-          usedSource = 'LRV';
-        }
-      }
+      extractedRaw = await extractRawGpmfOnce(pair.lrv);
+      sourceFile = pair.lrv;
+      usedSource = 'LRV';
     } catch (e) {
       console.log(`LRV extraction failed: ${e.message}`);
     }
@@ -376,24 +450,15 @@ async function processPair(pair) {
   if (!sourceFile && pair.mp4) {
     console.log(`Trying MP4: ${path.basename(pair.mp4)}`);
     try {
-      const fileStats = fs.statSync(pair.mp4);
-      if (fileStats.size > 2 * 1024 * 1024 * 1024) {
-        console.log('MP4 file too large, need to use streaming approach');
-        console.log('For large files, please use the GUI or split the file');
-      } else {
-        const fileBuffer = fs.readFileSync(pair.mp4);
-        const testData = await gpmfExtract(fileBuffer);
-        if (testData && testData.rawData && testData.rawData.length > 0) {
-          sourceFile = pair.mp4;
-          usedSource = 'MP4';
-        }
-      }
+      extractedRaw = await extractRawGpmfOnce(pair.mp4);
+      sourceFile = pair.mp4;
+      usedSource = 'MP4';
     } catch (e) {
       console.log(`MP4 extraction failed: ${e.message}`);
     }
   }
   
-  if (!sourceFile) {
+  if (!sourceFile || !extractedRaw) {
     console.error(`Could not extract telemetry from any source file`);
     return { success: false, baseName: pair.baseName, error: 'Could not extract telemetry from MP4 or LRV' };
   }
@@ -401,9 +466,12 @@ async function processPair(pair) {
   console.log(`Using source: ${usedSource} (${path.basename(sourceFile)})`);
   
   try {
-    const duration = await getVideoDuration(sourceFile);
+    const duration = (extractedRaw.timing && extractedRaw.timing.videoDuration)
+      ? extractedRaw.timing.videoDuration
+      : await probeDurationSec(sourceFile);
     
-    const telemetry = await extractTelemetry(sourceFile);
+    // Reuse already-extracted GPMF payload instead of re-reading the file 2 more times
+    const telemetry = await extractTelemetry(sourceFile, { rawData: extractedRaw });
     
     const outputFile = path.join(path.dirname(sourceFile), `${pair.baseName}.srt`);
     const srtContent = await generateSRT(telemetry, outputFile, duration);

@@ -110,18 +110,20 @@ async function detectHwEncoder() {
     });
 
     if (probeResult.ok) {
-      hwEncoderCache = { name: c.name, hwaccel: c.hwaccel, lastError: null };
+      if (!hwEncoderCache) {
+        hwEncoderCache = { name: c.name, hwaccel: c.hwaccel, lastError: null };
+      }
       hwEncoderProbedList.push({ ...c, ok: true, reason: null });
-      return hwEncoderCache;
     } else {
       // Remember the last failure so the badge can explain why.
-      hwEncoderCache = null;
-      hwEncoderLastError = `${c.name}: ${probeResult.stderr || 'unknown'}`;
+      if (!hwEncoderCache) {
+        hwEncoderLastError = `${c.name}: ${probeResult.stderr || 'unknown'}`;
+      }
       hwEncoderProbedList.push({ ...c, ok: false, reason: probeResult.stderr || 'unknown' });
     }
   }
 
-  return null;
+  return hwEncoderCache;
 }
 
 // Track the last probe failure so the UI can show *why* NVENC was rejected
@@ -224,8 +226,8 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
-      webSecurity: false
+      sandbox: true,
+      webSecurity: true
     },
     title: 'GoPro Telemetry & Video Merger'
   });
@@ -418,6 +420,92 @@ ipcMain.handle('get-output-dir', () => {
   return path.join(__dirname, '..', 'output');
 });
 
+// Scoped IPC helpers so renderer never needs direct Node fs/path access
+ipcMain.handle('resolve-paired-mp4s', async (event, filePaths) => {
+  if (!Array.isArray(filePaths)) return [];
+  const resolved = [];
+  for (const file of filePaths) {
+    if (typeof file !== 'string') continue;
+    const lower = file.toLowerCase();
+    if (lower.endsWith('.srt')) {
+      const baseName = path.basename(file, path.extname(file));
+      const dir = path.dirname(file);
+      const mp4Upper = path.join(dir, baseName + '.MP4');
+      const mp4Lower = path.join(dir, baseName + '.mp4');
+      const actual = fs.existsSync(mp4Upper) ? mp4Upper : (fs.existsSync(mp4Lower) ? mp4Lower : null);
+      if (actual && !resolved.includes(actual)) resolved.push(actual);
+    } else if (lower.endsWith('.lrv')) {
+      const baseName = path.basename(file, path.extname(file)).replace(/^GL/i, 'GX');
+      const dir = path.dirname(file);
+      const mp4Upper = path.join(dir, baseName + '.MP4');
+      const mp4Lower = path.join(dir, baseName + '.mp4');
+      const actual = fs.existsSync(mp4Upper) ? mp4Upper : (fs.existsSync(mp4Lower) ? mp4Lower : null);
+      if (actual && !resolved.includes(actual)) resolved.push(actual);
+    } else {
+      if (!resolved.includes(file)) resolved.push(file);
+    }
+  }
+  return resolved;
+});
+
+ipcMain.handle('get-file-timestamps', async (event, filePaths) => {
+  const out = {};
+  if (!Array.isArray(filePaths)) return out;
+  for (const fp of filePaths) {
+    try {
+      const st = fs.statSync(fp);
+      out[fp] = st.ctimeMs || st.mtimeMs || 0;
+    } catch (e) {
+      out[fp] = 0;
+    }
+  }
+  return out;
+});
+
+ipcMain.handle('merge-srt-only', async (event, mp4Paths) => {
+  if (!Array.isArray(mp4Paths) || mp4Paths.length === 0) {
+    return { success: false, error: 'No files selected' };
+  }
+  const srtFiles = [];
+  for (const mp4File of mp4Paths) {
+    const dir = path.dirname(mp4File);
+    const baseName = path.basename(mp4File, path.extname(mp4File));
+    const srtLower = path.join(dir, baseName + '.srt');
+    const srtUpper = path.join(dir, baseName + '.SRT');
+    let srtPath = null;
+    if (fs.existsSync(srtLower)) srtPath = srtLower;
+    else if (fs.existsSync(srtUpper)) srtPath = srtUpper;
+    if (srtPath) {
+      let ts = 0;
+      try {
+        const st = fs.statSync(mp4File);
+        ts = st.ctimeMs || st.mtimeMs || 0;
+      } catch (e) {}
+      srtFiles.push({ path: srtPath, mp4: mp4File, ts });
+    }
+  }
+  if (srtFiles.length === 0) {
+    return { success: false, error: 'No SRT files found for the selected videos' };
+  }
+  srtFiles.sort((a, b) => a.ts - b.ts);
+
+  let cumulativeOffset = 0;
+  let globalIndex = 1;
+  let mergedSrt = '';
+  for (const item of srtFiles) {
+    const entries = parseSrt(item.path);
+    let maxEnd = 0;
+    for (const entry of entries) {
+      if (entry.endTime > maxEnd) maxEnd = entry.endTime;
+      mergedSrt += `${globalIndex++}\n`;
+      mergedSrt += `${formatSrtTime(entry.startTime + cumulativeOffset)} --> ${formatSrtTime(entry.endTime + cumulativeOffset)}\n`;
+      mergedSrt += `${entry.text}\n\n`;
+    }
+    cumulativeOffset += maxEnd;
+  }
+  return { success: true, count: srtFiles.length, srtContent: mergedSrt };
+});
+
 // Helper function to get video creation date
 async function getVideoCreationDate(filePath) {
   return new Promise((resolve) => {
@@ -462,19 +550,37 @@ async function getVideoCreationDate(filePath) {
   });
 }
 
-// Helper function to sort videos by date (earliest first)
-async function sortVideosByDate(filePaths) {
-  const filesWithDates = [];
+// Run async mapper over items with bounded concurrency (preserves order).
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < items.length) {
+      const i = nextIdx++;
+      results[i] = await fn(items[i], i);
+    }
+  };
+  const workers = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results;
+}
 
-  for (const filePath of filePaths) {
-    const [date, stats] = await Promise.all([
-      getVideoCreationDate(filePath),
+// Helper function to sort videos by date (earliest first)
+// Single ffprobe call per file + bounded concurrency (6) instead of 2 sequential probes per file.
+async function sortVideosByDate(filePaths) {
+  const filesWithDates = await mapWithConcurrency(filePaths, 6, async (filePath) => {
+    const [probe, stats] = await Promise.all([
+      ffprobeJson(filePath),
       new Promise((resolve) => fs.stat(filePath, (err, s) => resolve(err ? null : s)))
     ]);
-    const probe = await ffprobeJson(filePath);
+    const creationTag = probe && probe.format && probe.format.tags && probe.format.tags.creation_time;
+    const parsedDate = creationTag ? new Date(creationTag) : null;
+    const date = (parsedDate && !isNaN(parsedDate.getTime()))
+      ? parsedDate
+      : (stats ? stats.mtime : new Date(0));
     const vStream = (probe && probe.streams || []).find((s) => s.codec_type === 'video') || {};
     const aStream = (probe && probe.streams || []).find((s) => s.codec_type === 'audio') || {};
-    filesWithDates.push({
+    return {
       name: path.basename(filePath),
       path: filePath,
       size: stats ? stats.size : 0,
@@ -485,8 +591,8 @@ async function sortVideosByDate(filePaths) {
       width: vStream.width || 0,
       height: vStream.height || 0,
       audioCodec: aStream.codec_name || null
-    });
-  }
+    };
+  });
 
   // Sort by date (earliest first)
   filesWithDates.sort((a, b) => a.date - b.date);
@@ -566,16 +672,15 @@ async function mergeSrtFiles(sortedFiles, sortedSrtFiles, outputPath) {
       continue;
     }
     
-    // Get video duration
+    // Get video duration asynchronously (non-blocking)
     let fileDuration = 0;
     try {
-      const { execSync } = require('child_process');
-      const output = execSync(`"${resolveTool('ffprobe')}" -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${videoPath}"`, {
-        encoding: 'utf-8',
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      fileDuration = parseFloat(output.trim()) * 1000;
-      console.log(`  Duration: ${(fileDuration / 1000).toFixed(1)}s`);
+      const probe = await ffprobeJson(videoPath);
+      const durSec = probe && probe.format ? parseFloat(probe.format.duration) : 0;
+      if (Number.isFinite(durSec) && durSec > 0) {
+        fileDuration = Math.round(durSec * 1000);
+        console.log(`  Duration: ${(fileDuration / 1000).toFixed(1)}s`);
+      }
     } catch (err) {
       console.log(`  Could not get duration, using SRT duration`);
     }
@@ -640,7 +745,8 @@ ipcMain.handle('merge-videos', async (event, options) => {
         stage: 'Sorting videos by date...',
         message: 'Reading video timestamps...'
       });
-      sortedFiles = await sortVideosByDate(files);
+      const sortedObjects = await sortVideosByDate(files);
+      sortedFiles = sortedObjects.map((f) => f.path);
     }
     
     const outputPath = outputDir || path.join(__dirname, '..', 'merged');
@@ -656,18 +762,12 @@ ipcMain.handle('merge-videos', async (event, options) => {
       message: `Found ${sortedFiles.length} videos to merge`
     });
     
-    // Create filelist for FFmpeg concat
-    // Use relative paths for Windows compatibility (no quotes needed for relative paths without spaces)
+    // Create filelist for FFmpeg concat (quoted absolute paths handle spaces safely)
     const filelistPath = path.join(outputPath, 'filelist.txt');
-    const filelistContentRelative = sortedFiles
-      .map(f => `file ${path.relative(outputPath, f).replace(/\\/g, '/')}`)
-      .join('\n');
-    fs.writeFileSync(filelistPath, filelistContentRelative, 'utf8');
-    
-    // Debug: Log the filelist content
-    console.log('=== Filelist Content ===');
-    console.log(filelistContentRelative);
-    console.log('========================');
+    const filelistContent = sortedFiles
+      .map(f => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+      .join('\n') + '\n';
+    fs.writeFileSync(filelistPath, filelistContent, 'utf8');
     
     mainWindow.webContents.send('merge-progress', {
       progress: 20,
@@ -691,12 +791,7 @@ ipcMain.handle('merge-videos', async (event, options) => {
         mergedPath
       ];
       
-      // Use PowerShell to handle paths with spaces correctly
-      const psCommand = `ffmpeg -f concat -safe 0 -i "${filelistPath}" -c copy -fflags +genpts "${mergedPath}"`;
-      console.log('=== PowerShell Command ===');
-      console.log(psCommand);
-      console.log('==========================');
-      const ffmpeg = spawn('powershell', ['-Command', psCommand]);
+      const ffmpeg = spawn(resolveTool('ffmpeg'), args, { windowsHide: true });
       
       ffmpeg.stderr.on('data', (data) => {
         ffmpegError += data.toString();
@@ -1184,6 +1279,20 @@ ipcMain.handle('get-nominatim-logs', async () => {
 // ============================================================
 
 const VIDEO_EXTS = new Set(['.mp4', '.MP4']);
+const DEFAULT_MAX_SEGMENT_GB = 128;
+const DEFAULT_MAX_SEGMENT_HOURS = 12;
+const DEFAULT_MAX_SEGMENT_BYTES = DEFAULT_MAX_SEGMENT_GB * 1024 * 1024 * 1024;
+const DEFAULT_MAX_SEGMENT_SECONDS = DEFAULT_MAX_SEGMENT_HOURS * 60 * 60;
+
+function segmentPatternToRegex(pattern) {
+  const base = path.basename(pattern);
+  const placeholder = '__SEG_NUM__';
+  const escaped = base
+    .replace(/%0?\d*d/g, placeholder)
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(new RegExp(placeholder, 'g'), '\\d+');
+  return new RegExp('^' + escaped + '$');
+}
 
 function isVideoFile(name) {
   const ext = path.extname(name);
@@ -1308,7 +1417,8 @@ ipcMain.handle('dashcam:detect-resume', async (event, { outputDir, outputName })
     const content = fs.readFileSync(newest.path, 'utf8');
     const lines = content.split('\n').map((l) => l.trim()).filter(Boolean);
 
-    // Parse `file 'F:/temp/part0001.ts'` lines
+    // Parse `file 'F:/temp/part0001.ts'` lines — STRICTLY only .ts files so
+    // source .mp4 files can NEVER be treated as disposable temp files.
     const tsRegex = /^file\s+'(.+)'$/;
     const tsFiles = [];
     for (const line of lines) {
@@ -1317,6 +1427,7 @@ ipcMain.handle('dashcam:detect-resume', async (event, { outputDir, outputName })
       // Normalize: in filelist we used forward slashes
       let ts = m[1].replace(/\//g, path.sep);
       if (!path.isAbsolute(ts)) ts = path.join(outputDir, ts);
+      if (!ts.toLowerCase().endsWith('.ts')) continue;
       tsFiles.push(ts);
     }
     if (tsFiles.length === 0) return null;
@@ -1349,7 +1460,7 @@ ipcMain.handle('dashcam:detect-resume', async (event, { outputDir, outputName })
 
     // Estimate final mp4 size: ~93% of input bytes
     const estimatedFinalBytes = Math.ceil(tsBytes * 0.93);
-    const maxSegmentBytes = 128 * 1024 * 1024 * 1024;
+    const maxSegmentBytes = DEFAULT_MAX_SEGMENT_BYTES;
     const needsSplit = estimatedFinalBytes > maxSegmentBytes;
     const segmentCount = needsSplit ? Math.ceil(estimatedFinalBytes / maxSegmentBytes) : 1;
 
@@ -1375,8 +1486,8 @@ ipcMain.handle('dashcam:detect-resume', async (event, { outputDir, outputName })
       tsBytes,
       tsGB: +(tsBytes / 1024 / 1024 / 1024).toFixed(2),
       estimatedFinalGB: +(estimatedFinalBytes / 1024 / 1024 / 1024).toFixed(2),
-      maxSegmentBytes: 256 * 1024 * 1024 * 1024,
-      maxSegmentSeconds: 12 * 60 * 60,
+      maxSegmentBytes: DEFAULT_MAX_SEGMENT_BYTES,
+      maxSegmentSeconds: DEFAULT_MAX_SEGMENT_SECONDS,
       needsSplit,
       segmentCount,
       partialOutputPath,
@@ -1393,6 +1504,8 @@ ipcMain.handle('dashcam:discard-resume', async (event, { fileListPath, tsFiles, 
   try {
     if (Array.isArray(tsFiles)) {
       for (const ts of tsFiles) {
+        // Safety guard: NEVER unlink non-.ts files (prevents accidental deletion of source MP4s)
+        if (typeof ts !== 'string' || !ts.toLowerCase().endsWith('.ts')) continue;
         try {
           fs.unlinkSync(ts);
           removed.ts++;
@@ -1422,13 +1535,16 @@ ipcMain.handle('dashcam:discard-resume', async (event, { fileListPath, tsFiles, 
 ipcMain.handle('dashcam:merge', async (event, options) => {
   const {
     files,
+    fileDurations = null, // optional pre-probed durations[] from renderer to avoid redundant ffprobe
     outputDir,
     outputName,
     tempDir = null,    // if null, uses outputDir
     cleanupTs = true,
-    rotate180 = false, // 180° rotation (vflip+hflip)
-    maxSegmentBytes = 128 * 1024 * 1024 * 1024,  // 128 GB per output (was 512; lowered because some Windows file systems / antivirus real-time scanners intermittently fail on single multi-hundred-GB outputs)
-    maxSegmentSeconds = 24 * 60 * 60,           // 24 hours per output
+    rotate180 = false, // 180° rotation
+    rotateMode = 'reencode', // 'metadata' (lossless instant) | 'reencode' (vflip+hflip)
+    directConcat = true, // try 1-pass MP4 concat first when not re-encoding (auto-falls back to TS)
+    maxSegmentBytes = DEFAULT_MAX_SEGMENT_BYTES,     // 128 GB per output
+    maxSegmentSeconds = DEFAULT_MAX_SEGMENT_SECONDS, // 12 hours per output
     resumeFrom = null  // { fileListPath, tsFiles, outputName, needsSplit, segmentTime, estimatedFinalBytes, totalInputBytes, totalInputSeconds, maxSegmentBytes, maxSegmentSeconds } | null
   } = options;
 
@@ -1460,15 +1576,17 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
     try { totalInputBytes += fs.statSync(f).size; } catch (e) {}
   }
 
-  // ===== Compute total duration via ffprobe (parallel, for segment splitting) =====
+  // ===== Compute total duration via ffprobe (bounded concurrency=8, reusing pre-probed durations) =====
   let totalInputSeconds = 0;
-  const durations = await Promise.all(files.map(async (f) => {
+  const durations = await mapWithConcurrency(files, 8, async (f, idx) => {
+    const cached = Array.isArray(fileDurations) ? Number(fileDurations[idx]) : 0;
+    if (Number.isFinite(cached) && cached > 0) return cached;
     try {
       const info = await ffprobeJson(f);
       const d = info && info.format ? parseFloat(info.format.duration) : 0;
       return d > 0 ? d : 0;
     } catch (e) { return 0; }
-  }));
+  });
   totalInputSeconds = durations.reduce((a, b) => a + b, 0);
 
   // Estimated final output size: concat is -c copy, so ~93% of input size
@@ -1500,12 +1618,17 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
     }
   };
 
-  // Pre-flight disk check: pick first dir with enough free space for inputs + TS files (~2x input)
-  // Use 1.95x to be safe (input + all TS + final output all coexist at peak).
-  // If output is split into segments, we still need same total disk (segments + TS).
+  const needsPixelRotate = Boolean(rotate180 && rotateMode !== 'metadata');
+  const outputRotateDegrees = (rotate180 && rotateMode === 'metadata') ? '180' : '0';
+  const hwEnc = needsPixelRotate ? getEffectiveEncoder() : null;
+
+  // Pre-flight disk check:
+  // Direct MP4 concat needs only ~1.05x input space (no intermediate .ts files);
+  // 2-phase TS rewrap needs ~1.95x (all TS + final output coexist at peak).
+  const canTryDirectConcat = Boolean(directConcat && !resumeFrom && !needsPixelRotate);
   let workingDir = null;
   let workingDirSource = null;
-  const requiredBytes = Math.ceil(totalInputBytes * 1.95);
+  const requiredBytes = Math.ceil(totalInputBytes * (canTryDirectConcat ? 1.05 : 1.95));
   const sendPreflight = (payload) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('dashcam:progress', payload);
@@ -1550,7 +1673,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
           workingDirSource = c.source;
           sendPreflight({
             phase: 'preflight',
-            message: `Disk OK on ${c.source} (${freeGB} GB free, need ~${(requiredBytes / 1024 / 1024 / 1024).toFixed(2)} GB${needsSplit ? `, will split into ${segmentCount} parts (<= ${(maxSegmentBytes / 1024 / 1024 / 1024).toFixed(0)} GB or <= ${Math.floor(maxSegmentSeconds / 3600)} h each)` : ''})${rotate180 ? `, rotation encoder: ${hwEnc || 'libx264 ultrafast'}` : ''}`,
+            message: `Disk OK on ${c.source} (${freeGB} GB free, need ~${(requiredBytes / 1024 / 1024 / 1024).toFixed(2)} GB${needsSplit ? `, will split into ${segmentCount} parts (<= ${(maxSegmentBytes / 1024 / 1024 / 1024).toFixed(0)} GB or <= ${Math.floor(maxSegmentSeconds / 3600)} h each)` : ''})${needsPixelRotate ? `, rotation encoder: ${hwEnc ? hwEnc.name : 'libx264 ultrafast'}` : (rotate180 ? ', rotation: lossless metadata 180°' : '')}`,
             tempDir: workingDir,
             tempDirSource: workingDirSource,
             diskFreeBytes: freeBytes,
@@ -1593,75 +1716,70 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
   let currentBitrateStr = '';   // e.g. "12.3 Mb/s"
   let currentFpsStr = '';       // e.g. "60 fps"
 
-  const collectStats = () => {
-    const nowCpu = process.cpuUsage();
-    const now = Date.now();
-    const dtMs = now - lastSampleAt;
-    const cpuDelta = (nowCpu.user - lastCpu.user) + (nowCpu.system - lastCpu.system);
-    const cpuPct = dtMs > 0 ? Math.min(100, (cpuDelta / 1000) / dtMs * 100) : 0;
-    lastCpu = nowCpu;
-    lastSampleAt = now;
-
-    const memMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
-
-    let diskFreeGB = null;
+  let statsBusy = false;
+  const collectStats = async () => {
+    if (statsBusy) return;
+    statsBusy = true;
     try {
-      // statfs is Node 18+; fall back to checking output dir size
-      const s = fs.statfsSync(outputDir);
-      diskFreeGB = +(s.bavail * s.bsize / 1024 / 1024 / 1024).toFixed(2);
-    } catch (e) {}
+      const nowCpu = process.cpuUsage();
+      const now = Date.now();
+      const dtMs = now - lastSampleAt;
+      const cpuDelta = (nowCpu.user - lastCpu.user) + (nowCpu.system - lastCpu.system);
+      const cpuPct = dtMs > 0 ? Math.min(100, (cpuDelta / 1000) / dtMs * 100) : 0;
+      lastCpu = nowCpu;
+      lastSampleAt = now;
 
-    let outputSize = 0;
-    if (needsSplit) {
-      // Sum all matching part files (each ffmpeg-segment output)
+      const memMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
+
+      let diskFreeGB = null;
       try {
-        const dir = path.dirname(segmentPattern);
-        const base = path.basename(segmentPattern);
-        // %03d in pattern => \d{3} in regex
-        const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%03d/g, '\\d{3}');
-        const re = new RegExp('^' + escaped + '$');
-        for (const f of fs.readdirSync(dir)) {
-          if (re.test(f)) {
-            try { outputSize += fs.statSync(path.join(dir, f)).size; } catch (e) {}
-          }
+        if (fs.promises && fs.promises.statfs) {
+          const s = await fs.promises.statfs(outputDir);
+          diskFreeGB = +(s.bavail * s.bsize / 1024 / 1024 / 1024).toFixed(2);
         }
       } catch (e) {}
-    } else if (fs.existsSync(finalPathSingle)) {
-      try { outputSize = fs.statSync(finalPathSingle).size; } catch (e) {}
-    }
-    currentOutputBytes = outputSize;
 
-    send({
-      phase: 'stats',
-      cpuPct: +cpuPct.toFixed(1),
-      memMB,
-      diskFreeGB,
-      outputBytes: outputSize,
-      totalInputBytes,
-      ffmpegSpeed: currentSpeedStr,
-      ffmpegBitrate: currentBitrateStr,
-      ffmpegFps: currentFpsStr,
-      tsTotal: files.length,
-      tsDone: tsFilesDone,
-      // eta1Ms set by convert.done; eta2Ms set by concat:progress (or fallback estimate)
-      eta1Ms: cachedEtaMs,
-      eta2Ms: (() => {
-        if (cachedEta2Ms != null) return cachedEta2Ms;
-        if (currentPhase === 'concat' && concatStartMs > 0 && totalConcatSeconds > 0) {
-          const elapsed = Date.now() - concatStartMs;
-          return Math.max(0, Math.round(elapsed * 0.15)); // rough estimate while ffmpeg parses
-        }
-        return null;
-      })(),
-      elapsedMs: phase1StartMs > 0 ? (Date.now() - phase1StartMs) : 0,
-      timestamp: now
-    });
+      let outputSize = 0;
+      if (needsSplit) {
+        try {
+          const dir = path.dirname(segmentPattern);
+          const re = segmentPatternToRegex(segmentPattern);
+          const entries = await fs.promises.readdir(dir);
+          for (const f of entries) {
+            if (re.test(f)) {
+              try { outputSize += (await fs.promises.stat(path.join(dir, f))).size; } catch (e) {}
+            }
+          }
+        } catch (e) {}
+      } else {
+        try { outputSize = (await fs.promises.stat(finalPathSingle)).size; } catch (e) {}
+      }
+      currentOutputBytes = outputSize;
+
+      send({
+        phase: 'stats',
+        cpuPct: +cpuPct.toFixed(1),
+        memMB,
+        diskFreeGB,
+        outputBytes: outputSize,
+        totalInputBytes,
+        ffmpegSpeed: currentSpeedStr,
+        ffmpegBitrate: currentBitrateStr,
+        ffmpegFps: currentFpsStr,
+        tsTotal: files.length,
+        tsDone: tsFilesDone,
+        etaMs: cachedEtaMs,
+        elapsedMs: phase1StartMs > 0 ? (Date.now() - phase1StartMs) : 0,
+        timestamp: now
+      });
+    } finally {
+      statsBusy = false;
+    }
   };
 
   let tsFilesDone = 0;
   let tsAvgMs = 0;        // rolling avg ms per TS
-  let cachedEtaMs = null;   // set by convert.done / concat; read by stats poller
-  let cachedEta2Ms = null; 
+  let cachedEtaMs = null; // single unified Total ETA (ms) across remaining phases
   let currentFileStart = 0; // ms timestamp when current file started
   let currentPhase = '';   // 'convert' | 'concat' | ''
   let statsTimer = null;
@@ -1676,7 +1794,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
   };
 
   const cancelledRef = { value: false };
-  activeMerger = { cancelled: cancelledRef };
+  activeMerger = { cancelled: cancelledRef, procs: new Set(), proc: null };
 
   const tsFiles = [];
   const tsTimings = []; // ms per TS conversion, for ETA
@@ -1699,6 +1817,21 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
   let phase2DoneBytes = 0; // bytes fully written so far (set on phase 2 start; not updated here)
   let skippedFilesBytes = 0; // input bytes we couldn't process (counted as "consumed")
 
+  // Unified Total ETA during Phase 1 = remaining Phase 1 time + estimated Phase 2 copy time.
+  // Ensures one single smooth ETA that never drops to 0s at the end of Phase 1 and jumps back up.
+  const PHASE2_COPY_BYTES_PER_MS = (120 * 1024 * 1024) / 1000; // ~120 MB/s conservative -c copy speed
+  const computePhase1TotalEtaMs = (cumulativeBytes, phaseElapsedMs) => {
+    if (phaseElapsedMs > 1500 && cumulativeBytes > 0) {
+      const p1BytesPerMs = cumulativeBytes / phaseElapsedMs;
+      const p1RemMs = Math.max(0, phase1TotalBytes - cumulativeBytes) / p1BytesPerMs;
+      const p2EstMs = needsPixelRotate
+        ? (phase2TotalBytes / PHASE2_COPY_BYTES_PER_MS)
+        : (phase2TotalBytes / p1BytesPerMs);
+      return Math.min(24 * 3600 * 1000, Math.max(0, Math.round(p1RemMs + p2EstMs)));
+    }
+    return cachedEtaMs;
+  };
+
   const formatHMS = (sec) => {
     sec = Math.floor(sec);
     const h = Math.floor(sec / 3600);
@@ -1710,6 +1843,175 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
   try {
     startStatsTimer();
 
+    // ===== Fast Path: Direct 1-pass MP4 concat (skip MP4 -> TS Phase 1) =====
+    // When not re-encoding, concatenating compatible MP4s directly avoids writing
+    // intermediate .ts files (~2x faster, ~50% less disk I/O & space). If ffmpeg
+    // rejects the direct concat (e.g., mixed codecs or corrupt input), we clean up
+    // partial output and fall back automatically to the 2-phase TS pipeline below.
+    let usedDirectConcat = false;
+    // Use a separate filename (directlist_*.txt) so detect-resume (filelist_*.txt)
+    // NEVER mistakes original source MP4s for disposable temp .ts segments if killed mid-run.
+    const directListPath = path.join(outputDir, `directlist_${stamp}.txt`);
+    if (canTryDirectConcat) {
+      const directListContent = files
+        .map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+        .join('\n') + '\n';
+      fs.writeFileSync(directListPath, directListContent, 'utf8');
+
+      const directArgs = needsSplit
+        ? [
+            '-y', '-nostdin', '-hide_banner', '-loglevel', 'info',
+            '-f', 'concat', '-safe', '0',
+            '-display_rotation:v:0', outputRotateDegrees,
+            '-i', directListPath,
+            '-c', 'copy',
+            '-fflags', '+genpts',
+            '-f', 'segment',
+            '-segment_time', String(segmentTime),
+            '-reset_timestamps', '1',
+            segmentPattern
+          ]
+        : [
+            '-y', '-nostdin', '-hide_banner', '-loglevel', 'info',
+            '-f', 'concat', '-safe', '0',
+            '-display_rotation:v:0', outputRotateDegrees,
+            '-i', directListPath,
+            '-c', 'copy',
+            '-fflags', '+genpts',
+            finalPath
+          ];
+
+      phase1StartMs = Date.now();
+      phase1Ms = 0;
+      phase1DoneBytes = 0;
+      phase2DoneBytes = 0;
+      concatStartMs = Date.now();
+      currentPhase = 'concat';
+      cachedEtaMs = null;
+      totalConcatSeconds = Math.floor(totalInputSeconds);
+
+      send({
+        phase: 'concat',
+        stage: 'starting',
+        directConcat: true,
+        tsTotal: files.length,
+        needsSplit,
+        segmentCount,
+        totalSeconds: totalInputSeconds,
+        phase1DoneBytes: 0,
+        phase1TotalBytes: 0,
+        phase2DoneBytes: 0,
+        phase2TotalBytes,
+        overallTotalBytes: phase2TotalBytes,
+        overallDoneBytes: 0,
+        message: `Direct concat (${files.length} files)...`
+      });
+
+      try {
+        await new Promise((resolve, reject) => {
+          const proc = spawn(resolveTool('ffmpeg'), directArgs, { windowsHide: true });
+          let stderr = '';
+          proc.stderr.on('data', (d) => {
+            const s = d.toString();
+            stderr += s;
+            const speedMatch = s.match(/speed=\s*([\d.]+)x/);
+            if (speedMatch) currentSpeedStr = speedMatch[1] + 'x';
+            const brMatch = s.match(/bitrate=\s*([\d.]+\s*\w+\/s)/);
+            if (brMatch) currentBitrateStr = brMatch[1];
+            const fpsMatch = s.match(/fps=\s*(\d+)/);
+            if (fpsMatch) currentFpsStr = fpsMatch[1] + ' fps';
+
+            const timeMatch = s.match(/time=(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?/);
+            if (timeMatch) {
+              const cur = parseInt(timeMatch[1]) * 3600 + parseInt(timeMatch[2]) * 60 + parseInt(timeMatch[3]);
+              const elapsed = Date.now() - concatStartMs;
+              let etaMs = null;
+              if (totalConcatSeconds > 0 && cur > 0) {
+                etaMs = Math.round(elapsed / cur * (totalConcatSeconds - cur));
+              } else if (currentOutputBytes > 0 && elapsed > 0 && estimatedFinalBytes > 0) {
+                const bytesPerMs = currentOutputBytes / elapsed;
+                etaMs = Math.round(Math.max(0, estimatedFinalBytes - currentOutputBytes) / bytesPerMs);
+              }
+              if (etaMs != null) {
+                if (etaMs < 0) etaMs = 0;
+                if (etaMs > 24 * 3600 * 1000) etaMs = 24 * 3600 * 1000;
+              }
+              const mbPerSec = elapsed > 0 ? (currentOutputBytes / 1024 / 1024) / (elapsed / 1000) : 0;
+              cachedEtaMs = etaMs;
+              phase2DoneBytes = currentOutputBytes;
+              send({
+                phase: 'concat',
+                stage: 'progress',
+                directConcat: true,
+                currentSeconds: cur,
+                totalSeconds: totalConcatSeconds,
+                elapsedMs: elapsed,
+                etaMs,
+                mbPerSec: +mbPerSec.toFixed(1),
+                ffmpegSpeed: currentSpeedStr,
+                ffmpegBitrate: currentBitrateStr,
+                ffmpegFps: currentFpsStr,
+                outputBytes: currentOutputBytes,
+                tsTotal: files.length,
+                phase1DoneBytes: 0,
+                phase1TotalBytes: 0,
+                phase2DoneBytes,
+                phase2TotalBytes,
+                overallTotalBytes: phase2TotalBytes,
+                overallDoneBytes: phase2DoneBytes,
+                message: totalConcatSeconds > 0
+                  ? `Direct concat: ${formatHMS(cur)} / ${formatHMS(totalConcatSeconds)}`
+                  : `Direct concat... ${(currentOutputBytes / 1024 / 1024).toFixed(0)} MB written`
+              });
+            }
+          });
+          proc.on('close', (code) => {
+            if (activeMerger && activeMerger.procs) activeMerger.procs.delete(proc);
+            concatElapsedMs = Date.now() - concatStartMs;
+            if (code === 0) resolve();
+            else reject(Object.assign(new Error(`Direct concat exit ${code}: ${stderr.slice(-400)}`), { _stderrTail: stderr.slice(-1000) }));
+          });
+          proc.on('error', (err) => {
+            if (activeMerger && activeMerger.procs) activeMerger.procs.delete(proc);
+            reject(err);
+          });
+          if (activeMerger && activeMerger.procs) activeMerger.procs.add(proc);
+          activeMerger.proc = proc;
+        });
+
+        usedDirectConcat = true;
+        try { fs.unlinkSync(directListPath); } catch (e) {}
+      } catch (directErr) {
+        try { fs.unlinkSync(directListPath); } catch (e) {}
+        if (cancelledRef.value) throw new Error('Cancelled');
+        const tail = (directErr._stderrTail || directErr.message || '').toLowerCase();
+        if (tail.includes('no space left') || tail.includes('enospc') || tail.includes('disk full')) {
+          throw directErr;
+        }
+        // Clean partial output before falling back to 2-phase TS rewrap
+        try { fs.unlinkSync(finalPathSingle); } catch (e) {}
+        if (needsSplit) {
+          try {
+            const dir = path.dirname(segmentPattern);
+            const re = segmentPatternToRegex(segmentPattern);
+            for (const f of fs.readdirSync(dir)) {
+              if (re.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} }
+            }
+          } catch (e) {}
+        }
+        phase1DoneBytes = 0;
+        phase2DoneBytes = 0;
+        currentOutputBytes = 0;
+        cachedEtaMs = null;
+        send({
+          phase: 'preflight',
+          level: 'warn',
+          message: `Direct MP4 concat failed (${directErr.message.slice(0, 120)}), falling back to 2-phase TS rewrap...`
+        });
+      }
+    }
+
+    if (!usedDirectConcat) {
     // ===== Resume path: skip Phase 1 if we have valid TS files from a previous session =====
     if (resumeFrom) {
       // Validate all referenced .ts files exist + have content
@@ -1764,8 +2066,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
         if (resumeFrom.needsSplit && resumeSegPattern) {
           try {
             const dir = path.dirname(resumeSegPattern);
-            const base = path.basename(resumeSegPattern).replace('%03d', '');
-            const re = new RegExp('^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\\d\\d\\d', '\\d+') + '$');
+            const re = segmentPatternToRegex(resumeSegPattern);
             for (const f of fs.readdirSync(dir)) {
               if (re.test(f)) {
                 try { fs.unlinkSync(path.join(dir, f)); } catch (e) {}
@@ -1832,8 +2133,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
       // hardware encoder engine; running more workers queues up and slows
       // each frame individually. `getEffectiveEncoder()` respects the user's
       // manual override (encoder dropdown in the UI).
-      const hwEnc = rotate180 ? getEffectiveEncoder() : null;
-      const workerCount = rotate180
+      const workerCount = needsPixelRotate
         ? (hwEnc ? Math.min(1, phase1Jobs.length)        // GPU encoder: 1 worker
                  : Math.min(2, phase1Jobs.length))       // CPU encoder: 2 workers
         : Math.min(cpuCount, phase1Jobs.length);
@@ -1870,7 +2170,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
       // We start with a per-file guess; actual ETA gets refined as files finish.
       const initialAvgPerFile = tsAvgMs > 0
         ? tsAvgMs
-        : (rotate180 ? (hwEnc ? 6000 : 12000) : 3000);
+        : (needsPixelRotate ? (hwEnc ? 6000 : 12000) : 3000);
       // Account for worker parallelism in the initial guess: ceil(remaining / workers)
       // files × avg-per-file, divided by worker count for wall-clock ETA.
       const remainingFiles0 = Math.max(0, phase1Jobs.length - tsTimings.length);
@@ -1897,7 +2197,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
           phase2TotalBytes,
           overallTotalBytes,
           overallDoneBytes: phase1DoneBytes + phase2DoneBytes,
-          message: rotate180
+          message: needsPixelRotate
             ? `Converting ${path.basename(j.file)} -> TS with 180° rotation (${workingDirSource})`
             : `Converting ${path.basename(j.file)} -> TS (${workingDirSource})`
         });
@@ -1960,7 +2260,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
             //       (Over-parallelizing libx264 ultrafast actually slows it down
             //       due to slice-partition overhead.)
             let ffmpegArgs;
-            if (rotate180) {
+            if (needsPixelRotate) {
               // Two flags together are required to reliably remove the input's
               // `Display Matrix: rotation=-180°` side data:
               //   1. `-noautorotate` tells FFmpeg NOT to auto-apply the source
@@ -2239,14 +2539,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
                   if (phase1FirstEmitAt === 0) phase1FirstEmitAt = now;
                   const phaseElapsed = now - phase1StartMs;
                   const cumulativeBytes = phase1DoneBytes + phase1InFlightBytes;
-                  let etaMs = cachedEtaMs;
-                  if (phaseElapsed > 2000 && cumulativeBytes > 0) {
-                    const cumulativeTput = cumulativeBytes / phaseElapsed;     // bytes/ms
-                    const remainingOverall = Math.max(0, phase1TotalBytes - cumulativeBytes);
-                    etaMs = cumulativeTput > 0
-                      ? Math.round(remainingOverall / cumulativeTput)
-                      : cachedEtaMs;
-                  }
+                  const etaMs = computePhase1TotalEtaMs(cumulativeBytes, phaseElapsed);
                   cachedEtaMs = etaMs;
                   const elapsed = now - t0;
                   const mbPerSec = elapsed > 0
@@ -2263,7 +2556,6 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
                     currentFileDone: progressInFlightBytes,
                     lastMs: elapsed,
                     etaMs,
-                    eta1Ms: etaMs,
                     mbPerSec: +mbPerSec.toFixed(1),
                     workerId,
                     workerCount,
@@ -2274,19 +2566,23 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
                     overallTotalBytes,
                     overallDoneBytes: cumulativeBytes + phase2DoneBytes,
                     elapsedMs: Date.now() - phase1StartMs,
-                    message: rotate180
+                    message: needsPixelRotate
                       ? `Rotating + encoding ${path.basename(job.file)} (${(progressInFlightBytes / 1024 / 1024).toFixed(0)} / ${(job.fileSize / 1024 / 1024).toFixed(0)} MB, ${mbPerSec.toFixed(1)} MB/s)`
                       : `Converting ${path.basename(job.file)} (${(progressInFlightBytes / 1024 / 1024).toFixed(0)} / ${(job.fileSize / 1024 / 1024).toFixed(0)} MB, ${mbPerSec.toFixed(1)} MB/s)`
                   });
                 }
               });
               proc.on('close', (code) => {
+                if (activeMerger && activeMerger.procs) activeMerger.procs.delete(proc);
                 if (code === 0) resolve(null);
                 else resolve(new Error(`FFmpeg TS exit ${code}: ${stderr.slice(-300)}`));
               });
-              proc.on('error', resolve);
-              // Track this as the active proc for cancellation; the most-recently
-              // started worker is the one to cancel on user request.
+              proc.on('error', (err) => {
+                if (activeMerger && activeMerger.procs) activeMerger.procs.delete(proc);
+                resolve(err);
+              });
+              // Track all active worker procs for cancellation.
+              if (activeMerger && activeMerger.procs) activeMerger.procs.add(proc);
               activeMerger.proc = proc;
             }).catch((err) => err);
 
@@ -2347,9 +2643,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
             // both workers' throughput.
             const elapsed = Date.now() - phase1StartMs;
             const cumulativeBytes = phase1DoneBytes + phase1InFlightBytes;
-            const bytesPerMs = elapsed > 0 && cumulativeBytes > 0 ? cumulativeBytes / elapsed : 0;
-            const remainingBytes = Math.max(0, phase1TotalBytes - cumulativeBytes);
-            const remaining = bytesPerMs > 0 ? remainingBytes / bytesPerMs : 0;
+            const remaining = computePhase1TotalEtaMs(cumulativeBytes, elapsed);
             cachedEtaMs = remaining;
             const mbPerSec = dt > 0 ? (job.fileSize / 1024 / 1024) / (dt / 1000) : 0;
             const avgMs = tsTimings.reduce((a, b) => a + b, 0) / tsTimings.length;
@@ -2363,7 +2657,6 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
               lastMs: dt,
               avgMs: tsAvgMs,
               etaMs: remaining,
-              eta1Ms: remaining,
               mbPerSec: +mbPerSec.toFixed(1),
               workerId,
               workerCount,
@@ -2431,27 +2724,27 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
     concatStartMs = Date.now();
     currentPhase = 'concat';
     cachedEtaMs = null;
-    totalConcatSeconds = 0;
+    totalConcatSeconds = Math.floor(totalInputSeconds);
     const ffmpegArgs = needsSplit
       ? [
           '-y', '-nostdin', '-hide_banner', '-loglevel', 'info',
           '-f', 'concat', '-safe', '0',
+          '-display_rotation:v:0', outputRotateDegrees,
           '-i', fileListPath,
           '-c', 'copy',
           '-fflags', '+genpts',
           '-f', 'segment',
           '-segment_time', String(segmentTime),
           '-reset_timestamps', '1',
-          '-metadata:s:v:0', 'rotate=0',
           segmentPattern
         ]
       : [
           '-y', '-nostdin', '-hide_banner', '-loglevel', 'info',
           '-f', 'concat', '-safe', '0',
+          '-display_rotation:v:0', outputRotateDegrees,
           '-i', fileListPath,
           '-c', 'copy',
           '-fflags', '+genpts',
-          '-metadata:s:v:0', 'rotate=0',
           finalPath
         ];
     // ===== Run FFmpeg concat with one auto-retry on crash =====
@@ -2512,7 +2805,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
           }
 
           const mbPerSec = elapsed > 0 ? (currentOutputBytes / 1024 / 1024) / (elapsed / 1000) : 0;
-          cachedEta2Ms = etaMs;
+          cachedEtaMs = etaMs;
           phase2DoneBytes = currentOutputBytes; // tracks phase 2 progress in bytes
           send({
             phase: 'concat',
@@ -2521,7 +2814,6 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
             totalSeconds: totalConcatSeconds,
             elapsedMs: elapsed,
             etaMs,
-            eta2Ms: etaMs,
             mbPerSec: +mbPerSec.toFixed(1),
             ffmpegSpeed: currentSpeedStr,
             ffmpegBitrate: currentBitrateStr,
@@ -2540,25 +2832,41 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
         }
       });
       proc.on('close', (code) => {
+        if (activeMerger && activeMerger.procs) activeMerger.procs.delete(proc);
         concatElapsedMs = Date.now() - concatStartMs;
         if (code === 0) resolve();
         else reject(Object.assign(new Error(`FFmpeg concat exit ${code}: ${stderr.slice(-500)}`), { _code: code, _stderrTail: stderr.slice(-2000) }));
       });
-      proc.on('error', reject);
+      proc.on('error', (err) => {
+        if (activeMerger && activeMerger.procs) activeMerger.procs.delete(proc);
+        reject(err);
+      });
+      if (activeMerger && activeMerger.procs) activeMerger.procs.add(proc);
       activeMerger.proc = proc;
     });
 
     let concatAttempts = 0;
     while (true) {
       concatAttempts += 1;
-      // Reset progress-related state for retry (so a fresh attempt's progress is clean)
+      // Reset progress-related state and clean partial outputs from attempt 1 before retry
       if (concatAttempts > 1) {
+        concatStartMs = Date.now();
         currentOutputBytes = 0;
         phase2DoneBytes = 0;
-        cachedEta2Ms = null;
+        cachedEtaMs = null;
         currentSpeedStr = '';
         currentBitrateStr = '';
         currentFpsStr = '';
+        try { fs.unlinkSync(finalPathSingle); } catch (e) {}
+        if (needsSplit) {
+          try {
+            const dir = path.dirname(segmentPattern);
+            const re = segmentPatternToRegex(segmentPattern);
+            for (const f of fs.readdirSync(dir)) {
+              if (re.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} }
+            }
+          } catch (e) {}
+        }
         send({
           phase: 'concat',
           stage: 'retry',
@@ -2596,6 +2904,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
       }
       try { fs.unlinkSync(fileListPath); } catch (e) {}
     }
+    } // end if (!usedDirectConcat)
 
     // ===== Collect final output(s) =====
     let finalOutputs = [];     // [{ path, size }]
@@ -2631,10 +2940,13 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
 
     stopStatsTimer();
     phase2DoneBytes = totalFinalBytes;          // phase 2 finished
-    phase1DoneBytes = phase1TotalBytes;          // ensure 100% even if resume or skip
+    const finalOverallTotal = usedDirectConcat ? totalFinalBytes : (phase1TotalBytes + totalFinalBytes);
+    const finalOverallDone = finalOverallTotal;
+    if (!usedDirectConcat) phase1DoneBytes = phase1TotalBytes;
     send({
       phase: 'done',
       success: true,
+      directConcat: usedDirectConcat,
       outputPath: needsSplit ? null : finalPathSingle,
       outputPaths: finalOutputs,
       size: totalFinalBytes,
@@ -2643,11 +2955,11 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
       phase1Ms,
       phase2Ms: concatElapsedMs,
       phase1DoneBytes,
-      phase1TotalBytes,
+      phase1TotalBytes: usedDirectConcat ? 0 : phase1TotalBytes,
       phase2DoneBytes,
-      phase2TotalBytes,
-      overallTotalBytes,
-      overallDoneBytes: phase1DoneBytes + phase2DoneBytes,
+      phase2TotalBytes: totalFinalBytes,
+      overallTotalBytes: finalOverallTotal,
+      overallDoneBytes: finalOverallDone,
       avgSpeedMBps: +(totalFinalBytes / 1024 / 1024 / ((phase1Ms + concatElapsedMs) / 1000)).toFixed(1),
       skippedInputs: skippedInputs.slice(),     // [{file, reason}] of corrupt inputs skipped
       skippedCount: skippedInputs.length,
@@ -2680,8 +2992,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
       if (needsSplit) {
         try {
           const dir = path.dirname(segmentPattern);
-          const base = path.basename(segmentPattern).replace('%03d', '');
-          const re = new RegExp('^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\\d\\d\\d', '\\d+') + '$');
+          const re = segmentPatternToRegex(segmentPattern);
           for (const f of fs.readdirSync(dir)) {
             if (re.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} }
           }
@@ -2701,8 +3012,7 @@ ipcMain.handle('dashcam:merge', async (event, options) => {
     if (needsSplit) {
       try {
         const dir = path.dirname(segmentPattern);
-        const base = path.basename(segmentPattern).replace('%03d', '');
-        const re = new RegExp('^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\\d\\d\\d', '\\d+') + '$');
+        const re = segmentPatternToRegex(segmentPattern);
         for (const f of fs.readdirSync(dir)) {
           if (re.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} }
         }
@@ -2727,8 +3037,8 @@ ipcMain.handle('dashcam:split', async (event, options) => {
     files,
     outputDir,
     outputName = 'splitted',
-    maxSegmentBytes  = 256 * 1024 * 1024 * 1024,   // 256 GB
-    maxSegmentSeconds = 12 * 60 * 60               // 12 h
+    maxSegmentBytes  = DEFAULT_MAX_SEGMENT_BYTES,   // 128 GB
+    maxSegmentSeconds = DEFAULT_MAX_SEGMENT_SECONDS // 12 h
   } = options || {};
 
   if (!Array.isArray(files) || files.length === 0) {
@@ -2784,11 +3094,11 @@ ipcMain.handle('dashcam:split', async (event, options) => {
       const fileSize = (() => { try { return fs.statSync(file).size; } catch (e) { return 0; } })();
       const ext = path.extname(file) || '.mp4';
       const base = path.basename(file, ext);
-      // Per-file pattern: <outputName>/<originalBase>_part%03d<ext>
-      // If user supplied outputName, use it verbatim; else derive from source filename.
-      const fileBase = (outputName && files.length === 1)
-        ? outputName
-        : `${outputName || base}`;
+      // Per-file pattern: <outputName>_<originalBase>_part%03d<ext> for multi-file
+      // so multiple files never overwrite each other; single file uses outputName verbatim.
+      const fileBase = outputName
+        ? (files.length === 1 ? outputName : `${outputName}_${base}`)
+        : base;
       const pattern = path.join(outputDir, `${fileBase}_part%03d${ext}`);
 
       send({
@@ -2882,15 +3192,24 @@ ipcMain.handle('dashcam:split', async (event, options) => {
             const processedSec = h * 3600 + m * 60 + sec;
             lastReportedSec = processedSec;
             const pct = durationSec > 0 ? Math.min(100, processedSec / durationSec * 100) : 0;
-      // Per-file progress ETA: use real measured throughput (input seconds / wall seconds)
-      // instead of a fixed 1.2× realtime assumption. This auto-corrects for slow disks,
-      // network drives, etc. Falls back to /1.2 only until we have >=1s of real data.
+      // Unified Total Job ETA across all files (not just current file) so ETA
+      // never jumps between per-file progress and multi-file completion.
       const elapsedMs = Date.now() - partStartMs;
-      let etaMs;
+      const jobElapsedMs = Date.now() - fileStartMs;
       const speedup = elapsedMs > 1000 && processedSec > 0
-        ? processedSec / (elapsedMs / 1000)   // input-seconds per wall-second
-        : 1.2;                                  // initial guess
-      etaMs = Math.max(0, (durationSec - processedSec) * 1000 / speedup);
+        ? processedSec / (elapsedMs / 1000)
+        : 1.2;
+      const currentFileDoneBytes = (durationSec > 0 && fileSize > 0)
+        ? fileSize * Math.min(1, processedSec / durationSec)
+        : 0;
+      const jobDoneBytes = processedBytes + currentFileDoneBytes;
+      let etaMs;
+      if (jobDoneBytes > 0 && jobElapsedMs > 1000 && totalBytes > 0) {
+        const bytesPerMs = jobDoneBytes / jobElapsedMs;
+        etaMs = Math.round(Math.max(0, totalBytes - jobDoneBytes) / bytesPerMs);
+      } else {
+        etaMs = Math.round(Math.max(0, (durationSec - processedSec) * 1000 / speedup));
+      }
       send({
         phase: 'split',
         stage: 'progress',
@@ -2905,7 +3224,7 @@ ipcMain.handle('dashcam:split', async (event, options) => {
         pct: +pct.toFixed(1),
         etaMs,
         speedup: +speedup.toFixed(2),
-        elapsedMs,
+        elapsedMs: jobElapsedMs,
         message: `Splitting ${path.basename(file)} (${pct.toFixed(0)}%, ETA ${Math.ceil(etaMs / 1000)}s)`
       });
           }
@@ -2935,8 +3254,7 @@ ipcMain.handle('dashcam:split', async (event, options) => {
         skippedInputs.push({ file: path.basename(file), reason });
         // Roll back any partial segments that did get written
         const segDir = path.dirname(pattern);
-        const segBase = path.basename(pattern).replace('%03d', '');
-        const segRe = new RegExp('^' + segBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\\d\\d\\d', '\\d+') + '$');
+        const segRe = segmentPatternToRegex(pattern);
         try {
           for (const f of fs.readdirSync(segDir)) {
             if (segRe.test(f)) {
@@ -2962,8 +3280,7 @@ ipcMain.handle('dashcam:split', async (event, options) => {
       // Gather the produced segment files
       try {
         const segDir = path.dirname(pattern);
-        const segBase = path.basename(pattern).replace('%03d', '');
-        const segRe = new RegExp('^' + segBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\\d\\d\\d', '\\d+') + '$');
+        const segRe = segmentPatternToRegex(pattern);
         for (const f of fs.readdirSync(segDir)) {
           if (segRe.test(f)) {
             const p = path.join(segDir, f);
@@ -3071,18 +3388,31 @@ ipcMain.handle('dashcam:cancel', async () => {
   }
   if (!activeMerger) return { success: false, error: 'No active split/merge' };
   activeMerger.cancelled.value = true;
-  if (activeMerger.proc) {
-    try { activeMerger.proc.kill('SIGTERM'); } catch (e) {}
-    // On Windows, SIGTERM doesn't really work; use kill()
-    try { activeMerger.proc.kill(); } catch (e) {}
+  const procsToKill = new Set();
+  if (activeMerger.procs) {
+    for (const p of activeMerger.procs) procsToKill.add(p);
   }
-  return { success: true, target: 'merger' };
+  if (activeMerger.proc) procsToKill.add(activeMerger.proc);
+  for (const p of procsToKill) {
+    try { p.kill('SIGTERM'); } catch (e) {}
+    // On Windows, SIGTERM doesn't really work; use kill()
+    try { p.kill(); } catch (e) {}
+  }
+  return { success: true, target: 'merger', killed: procsToKill.size };
 });
 
 ipcMain.handle('dashcam:reveal', async (event, filePath) => {
   if (!filePath || !fs.existsSync(filePath)) return { success: false };
   const { shell } = require('electron');
-  shell.showItemInFolder(filePath);
+  try {
+    if (fs.statSync(filePath).isDirectory()) {
+      await shell.openPath(filePath);
+    } else {
+      shell.showItemInFolder(filePath);
+    }
+  } catch (e) {
+    shell.showItemInFolder(filePath);
+  }
   return { success: true };
 });
 
